@@ -12,6 +12,7 @@ use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
     self, cell::Cell, test::TermSize, viewport_to_point, Term, TermMode,
 };
+use alacritty_terminal::vte::ansi::Processor;
 use alacritty_terminal::{tty, Grid};
 use iced::keyboard::Modifiers;
 use iced_core::Size;
@@ -27,6 +28,7 @@ const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|http
 #[derive(Debug, Clone)]
 pub enum Command {
     Write(Vec<u8>),
+    ProcessPtyBytes(Vec<u8>),
     Scroll(i32),
     Resize(Option<Size<f32>>, Option<Size<f32>>),
     SelectStart(SelectionType, (f32, f32)),
@@ -134,9 +136,14 @@ impl From<TerminalSize> for WindowSize {
 pub struct Backend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
-    notifier: Notifier,
+    pty: PtyMode,
     last_content: RenderableContent,
     pub(crate) url_regex: RegexSearch,
+}
+
+enum PtyMode {
+    Internal(Notifier),
+    External(Processor),
 }
 
 impl Backend {
@@ -183,10 +190,36 @@ impl Backend {
         Ok(Self {
             term: term.clone(),
             size: terminal_size,
-            notifier,
+            pty: PtyMode::Internal(notifier),
             last_content: initial_content,
             url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
         })
+    }
+
+    pub fn new_external(pty_event_proxy_sender: mpsc::Sender<Event>) -> Self {
+        let config = term::Config::default();
+        let terminal_size = TerminalSize::default();
+        let event_proxy = EventProxy(pty_event_proxy_sender);
+
+        let mut term = Term::new(config, &terminal_size, event_proxy);
+        let cursor = term.grid_mut().cursor_cell().clone();
+
+        let initial_content = RenderableContent {
+            grid: term.grid().clone(),
+            selectable_range: None,
+            terminal_mode: *term.mode(),
+            terminal_size,
+            cursor: cursor.clone(),
+            hovered_hyperlink: None,
+        };
+
+        Self {
+            term: Arc::new(FairMutex::new(term)),
+            size: terminal_size,
+            pty: PtyMode::External(Processor::default()),
+            last_content: initial_content,
+            url_regex: RegexSearch::new(URL_REGEX).expect("invalid url regexp"),
+        }
     }
 
     pub fn handle(&mut self, cmd: Command) -> Action {
@@ -203,20 +236,26 @@ impl Backend {
                         action = Action::ChangeTitle(title);
                     },
                     Event::PtyWrite(pty) => {
-                        self.notifier.notify(pty.into_bytes())
+                        action = self.write_or_action(pty.into_bytes());
                     },
                     _ => {},
                 };
             },
             Command::Write(input) => {
-                self.write(input);
+                action = self.write_or_action(input);
                 term.scroll_display(Scroll::Bottom);
             },
+            Command::ProcessPtyBytes(bytes) => {
+                if let PtyMode::External(parser) = &mut self.pty {
+                    parser.advance(&mut *term, &bytes);
+                    term.scroll_display(Scroll::Bottom);
+                }
+            },
             Command::Scroll(delta) => {
-                self.scroll(&mut term, delta);
+                action = self.scroll(&mut term, delta);
             },
             Command::Resize(layout_size, font_measure) => {
-                self.resize(&mut term, layout_size, font_measure);
+                action = self.resize(&mut term, layout_size, font_measure);
             },
             Command::SelectStart(selection_type, (x, y)) => {
                 self.start_selection(&mut term, selection_type, x, y);
@@ -228,7 +267,8 @@ impl Backend {
                 self.process_link_action(&term, link_action, point);
             },
             Command::MouseReport(button, modifiers, point, pressed) => {
-                self.process_mouse_report(button, modifiers, point, pressed);
+                action = self
+                    .process_mouse_report(button, modifiers, point, pressed);
             },
         };
 
@@ -283,7 +323,7 @@ impl Backend {
         modifiers: Modifiers,
         point: Point,
         pressed: bool,
-    ) {
+    ) -> Action {
         let mut mods = 0;
         if modifiers.contains(Modifiers::SHIFT) {
             mods += 4;
@@ -313,7 +353,12 @@ impl Backend {
         }
     }
 
-    fn sgr_mouse_report(&self, point: Point, button: u8, pressed: bool) {
+    fn sgr_mouse_report(
+        &self,
+        point: Point,
+        button: u8,
+        pressed: bool,
+    ) -> Action {
         let c = if pressed { 'M' } else { 'm' };
 
         let msg = format!(
@@ -324,15 +369,20 @@ impl Backend {
             c
         );
 
-        self.notifier.notify(msg.as_bytes().to_vec());
+        self.write_or_action(msg.as_bytes().to_vec())
     }
 
-    fn normal_mouse_report(&self, point: Point, button: u8, is_utf8: bool) {
+    fn normal_mouse_report(
+        &self,
+        point: Point,
+        button: u8,
+        is_utf8: bool,
+    ) -> Action {
         let Point { line, column } = point;
         let max_point = if is_utf8 { 2015 } else { 223 };
 
         if line >= max_point || column >= max_point {
-            return;
+            return Action::Ignore;
         }
 
         let mut msg = vec![b'\x1b', b'[', b'M', 32 + button];
@@ -356,7 +406,7 @@ impl Backend {
             msg.push(32 + 1 + line.0 as u8);
         }
 
-        self.notifier.notify(msg);
+        self.write_or_action(msg)
     }
 
     fn start_selection(
@@ -424,7 +474,7 @@ impl Backend {
         terminal: &mut Term<EventProxy>,
         layout_size: Option<Size<f32>>,
         font_measure: Option<Size<f32>>,
-    ) {
+    ) -> Action {
         if let Some(size) = layout_size {
             self.size.layout_height = size.height;
             self.size.layout_width = size.width;
@@ -442,19 +492,45 @@ impl Backend {
         if lines > 0 && cols > 0 {
             self.size.num_lines = lines;
             self.size.num_cols = cols;
-            self.notifier.on_resize(self.size.into());
             terminal.resize(TermSize::new(
                 self.size.num_cols as usize,
                 self.size.num_lines as usize,
             ));
+            return self.resize_or_action(self.size.into());
+        }
+
+        Action::Ignore
+    }
+
+    fn write_or_action<I: Into<Cow<'static, [u8]>>>(&self, input: I) -> Action {
+        let input = input.into();
+        match &self.pty {
+            PtyMode::Internal(notifier) => {
+                notifier.notify(input);
+                Action::Ignore
+            },
+            PtyMode::External(_) => Action::Write(input.into_owned()),
         }
     }
 
-    fn write<I: Into<Cow<'static, [u8]>>>(&self, input: I) {
-        self.notifier.notify(input);
+    fn resize_or_action(&mut self, window_size: WindowSize) -> Action {
+        match &mut self.pty {
+            PtyMode::Internal(notifier) => {
+                notifier.on_resize(window_size);
+                Action::Ignore
+            },
+            PtyMode::External(_) => Action::Resize {
+                rows: window_size.num_lines,
+                cols: window_size.num_cols,
+            },
+        }
     }
 
-    fn scroll(&mut self, terminal: &mut Term<EventProxy>, delta_value: i32) {
+    fn scroll(
+        &mut self,
+        terminal: &mut Term<EventProxy>,
+        delta_value: i32,
+    ) -> Action {
         if delta_value != 0 {
             let scroll = Scroll::Delta(delta_value);
             if terminal
@@ -470,11 +546,13 @@ impl Backend {
                     content.push(line_cmd);
                 }
 
-                self.notifier.notify(content);
+                return self.write_or_action(content);
             } else {
                 terminal.grid_mut().scroll_display(scroll);
             }
         }
+
+        Action::Ignore
     }
 
     pub fn selectable_content(&self) -> String {
@@ -571,7 +649,9 @@ impl Default for RenderableContent {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        let _ = self.notifier.0.send(Msg::Shutdown);
+        if let PtyMode::Internal(notifier) = &self.pty {
+            let _ = notifier.0.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -580,6 +660,44 @@ pub struct EventProxy(mpsc::Sender<Event>);
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
-        let _ = self.0.try_send(event);
+        let _ = self.0.blocking_send(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_backend_emits_io_actions_and_processes_pty_bytes() {
+        let (tx, _rx) = mpsc::channel(100);
+        let mut backend = Backend::new_external(tx);
+
+        assert_eq!(
+            backend.handle(Command::Write(b"echo hi\r".to_vec())),
+            Action::Write(b"echo hi\r".to_vec())
+        );
+
+        assert_eq!(
+            backend.handle(Command::Resize(
+                Some(Size::new(160.0, 50.0)),
+                Some(Size::new(10.0, 10.0)),
+            )),
+            Action::Resize { rows: 5, cols: 16 }
+        );
+
+        assert_eq!(
+            backend.handle(Command::ProcessPtyBytes(b"hello".to_vec())),
+            Action::Ignore
+        );
+        backend.sync();
+
+        let visible = backend
+            .renderable_content()
+            .grid
+            .display_iter()
+            .map(|cell| cell.c)
+            .collect::<String>();
+        assert!(visible.contains("hello"));
     }
 }

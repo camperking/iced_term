@@ -61,6 +61,23 @@ impl Terminal {
         })
     }
 
+    pub fn new_external(id: u64, settings: Settings) -> Self {
+        let (backend_event_tx, backend_event_rx) = mpsc::channel(100);
+        let theme = Theme::new(settings.theme);
+        let font = TermFont::new(settings.font);
+
+        Self {
+            id,
+            widget_id: iced::widget::Id::unique(),
+            font,
+            theme,
+            bindings: BindingsLayout::default(),
+            cache: Cache::default(),
+            backend: backend::Backend::new_external(backend_event_tx),
+            backend_event_rx: Arc::new(Mutex::new(backend_event_rx)),
+        }
+    }
+
     pub fn widget_id(&self) -> &iced::widget::Id {
         &self.widget_id
     }
@@ -130,29 +147,24 @@ fn terminal_subscription_stream(
 ) -> BoxStream<'static, Event> {
     let id = data.id;
     let event_receiver = data.event_receiver.clone();
-    iced::stream::channel(1000, async move |mut output| {
-        let mut shutdown = false;
-        loop {
-            let mut event_receiver = event_receiver.lock().await;
-            match event_receiver.recv().await {
-                Some(event) => {
-                    if let AlacrittyEvent::Exit = event {
-                        shutdown = true
-                    };
-
-                    output
-                        .send(Event::BackendCall(id, backend::Command::ProcessAlacrittyEvent(event)))
-                        .await
-                        .unwrap_or_else(|_| {
-                            panic!("iced_term stream {}: sending BackendEventReceived event is failed", id)
-                        });
-                },
-                None => {
-                    if !shutdown {
-                        panic!("iced_term stream {}: terminal event channel closed unexpected", id);
-                    }
-                },
-            }
+    iced::stream::channel(1000, async move |mut output| loop {
+        let mut event_receiver = event_receiver.lock().await;
+        match event_receiver.recv().await {
+            Some(event) => {
+                if output
+                    .send(Event::BackendCall(
+                        id,
+                        backend::Command::ProcessAlacrittyEvent(event),
+                    ))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            },
+            None => {
+                break;
+            },
         }
     })
     .boxed()
